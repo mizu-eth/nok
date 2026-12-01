@@ -1,0 +1,384 @@
+#!/bin/sh
+
+set -euo pipefail
+
+fatal() {
+    echo >&2 "Error: $*"
+    exit 1
+}
+
+[ "$(type printf)" = 'printf is a shell builtin' ] || fatal 'insecure printf'
+
+help() {
+    cat <<-EOF
+	server: nok <conffile> [--load-otp] [--reset-table]
+	client: nok <conffile> [--fallback[=<nonce>]] [--connect] udp|tcp <port> [<hostname>]
+	
+	<conffile>
+	    File defining the configuration variables. If only composed of a-zA-Z0-9_-,
+	    will look for <conffile>.conf in ~/.config/nok/ then /etc/nok/ before
+	    current directory.
+	    Required: ifaces, port_params
+	    Optional: table, priority, fallback_nonce, hostname (client-side only)
+	    See README for details.
+	-h|--help
+	    Print this help.
+	
+	SERVER
+	
+	--load-otp
+	    Compute and load the OTP tokens for the current one-minute time period
+	    (and set up table if it doesn't already exist).
+	--reset-table
+	    Destroy current table (if any) and set up new table; combine with --load-otp
+	    to also load OTP tokens.
+	--delete-table
+	    Delete table.
+	
+	CLIENT
+	
+	udp|tcp <port>
+	    protocol and port to knock for.
+	<hostname>
+	    IP or hostname of server. Defaults to hostname conf if defined in conffile.
+	--fallback[=<nonce>]
+	    Send the fallback token instead of an OTP. Should only be used as a last
+	    resort. After use (even unsuccessful), the fallback_nonce conf should be
+	    incremented in the conffile on the server (and client) side and then the
+	    knock table reloaded (using --reset-table on the server).
+	    If <nonce> is provided, use that instead of the fallback_nonce config (will
+	    only work if it matches the server's fallback_nonce).
+	--connect
+	    After knocking, connect to knocked ip and port using nc (capturing stdin and
+	    stdout). Useful for ssh config's ProxyCommand to automatically knock before
+	    establishing an ssh connection.
+	
+	Example usage:
+	    $ nok myserv tcp 22 && ssh [...]
+	    Or in ~/.ssh/config: ProxyCommand nok --connect myserv tcp %p %h
+	EOF
+}
+
+##################################################################################################################################
+
+# Argument handling.
+
+conf=
+# server options
+server=
+srv_reset_table=
+srv_delete_table=
+srv_load_otp=
+# client options
+client=
+cli_proto=
+cli_port=
+cli_ip=
+cli_use_fallback=
+cli_fallback_override=
+cli_connect=
+
+while [ $# -ne 0 ]; do
+    case $1 in
+    -h|--help) help; exit 0;;
+
+    --load-otp) server=1; srv_load_otp=1;;
+    --reset-table) server=1; srv_reset_table=1;;
+    --delete-table) server=1; srv_delete_table=1;;
+
+    --fallback) client=1; cli_use_fallback=1;;
+    --fallback=?*) client=1; cli_use_fallback=1; cli_fallback_override=${1#--fallback=};;
+    --connect) client=1; cli_connect=1;;
+
+    -*) fatal "bad option: $1";;
+
+    ?*) if [ -z "$conf" ] ; then conf=$1
+        elif [ -z "$cli_proto" ]; then client=1; cli_proto=$1
+        elif [ -z "$cli_port" ]; then client=1; cli_port=$1
+        elif [ -z "$cli_ip" ]; then client=1; cli_ip=$1
+        else fatal 'too many arguments'
+        fi
+        ;;
+
+    *) fatal "empty argument ($1)"
+    esac
+    shift
+done
+
+[ -n "$conf" ] || fatal "no config file provided"
+[ "$client" -o "$server" ] || fatal "neither client nor server options provided"
+[ "$client" -a "$server" ] && fatal "mix of client and server options"
+
+# Config file loading.
+
+ifaces=
+table=knock
+priority='dstnat - 1'
+fallback_nonce=0
+hostname=
+port_params=
+
+if printf %s "$conf" | egrep -q '^[a-zA-Z0-9_-]+$'; then
+    if [ -e ~/.config/nok/"$conf".conf ]; then
+        conf=~/.config/nok/"$conf".conf
+    elif [ -e /etc/nok/"$conf".conf ]; then
+        conf=~/etc/nok/"$conf".conf
+    fi
+fi
+conf=$(readlink -f "$conf")
+
+conf_vars=$(awk <"$conf" -v conf="$conf" '
+    function print_line() { printf "%s\n", gensub(/^([a-z_]+)\s*=\s*/, "\\1=", "1", line) }
+    /^\s*(#.*)?$/ { next }
+    { sub(/\s+(#.*)?$/, "") }
+    /^(ifaces|table|priority|fallback_nonce|hostname|port_params)\s*=/ { if (line) print_line(); line = $0; next }
+    /^\s/ && line { sub(/^\s+/, " "); line = line $0; next }
+    { print "Error: invalid line in " conf ": " NR ": " $0 >"/dev/stderr"; exit 1 }
+    END { print_line() }'
+)
+
+while IFS='=' read lhs rhs; do
+    tmp=$rhs
+    eval "$lhs=\$tmp"
+done <<-EOF
+	$conf_vars
+	EOF
+
+[ -z "$ifaces" ] && fatal "ifaces must be defined in $conf"
+[ -z "$port_params" ] && fatal "port_params must be defined in $conf"
+
+##################################################################################################################################
+
+# Common functions.
+
+read_port_params() {
+    IFS=: read _proto _port _flags _key <<-EOF
+	$1
+	EOF
+}
+
+otp_hex() {
+    local nonce=$1 key=$2
+    printf '%s|%s' "$key" "$nonce" | sha256sum | cut -d' ' -f1
+}
+
+##################################################################################################################################
+
+# Client.
+
+if [ "$client" ]; then
+    [ -n "$cli_proto" -a -n "$cli_port" ] || fatal "knock client: protocol and port arguments required"
+    [ "$cli_proto" = udp -o "$cli_proto" = tcp ] || fatal "knock client: expected tcp or udp; got: $cli_proto"
+    printf %s "$cli_port" | grep -q '^[1-9][0-9]*$' || fatal "knock client: expected port number; got: $cli_port"
+
+    if [ -z "$cli_ip" ]; then
+        [ -n "$hostname" ] || fatal "ip not specified on command line and hostname is not configured"
+        cli_ip=$hostname
+    fi
+
+    if nc --help 2>&1 | grep -q GNU; then
+        nc_uq0='nc -u -c' # GNU netcat
+    else
+        nc_uq0='nc -u -q0' # openbsd/traditional netcat (hopefully)
+    fi
+
+    nonce=$(
+        if [ "$cli_use_fallback" ]; then
+            printf >&2 'knock client: Are you sure you want to use the fallback (nonce %s)?\n' "${cli_fallback_override:-$fallback_nonce}"
+            echo >&2 'After use, the fallback_nonce parameter should be incremented on the server (and client) side and then' \
+                     'the knock table reloaded (using --reset-table on the server).'
+            read -p 'y/n> ' answer
+            printf %s "$answer" | egrep -qi '^y(es)?$' || { echo >&2 "Aborting."; exit 1; }
+            echo "${cli_fallback_override:-$fallback_nonce}"
+        else
+            d=$(date +%s)
+            echo $((($d - 5) / 60 * 60))
+        fi
+    )
+
+    found=
+    for i in $port_params; do
+        read_port_params "$i"
+        [ "$_proto" = "$cli_proto" -a "$_port" = "$cli_port" ] && found=1 && break
+    done
+    [ "$found" ] || fatal "couldn't find a key for $cli_proto/$cli_port"
+
+    echo >&2 -n '** knock '
+    # If the binary xxd output happens to contain a \n and the second line gets buffered after GNU netcat starts reading, it sends
+    # out the partial data in a UDP packet without waiting. So we write the final result to file instead of piping.
+    binotp=$(mktemp) && exec 9>"$binotp" && rm "$binotp"
+    otp_hex "$nonce" "$_key" | xxd -p -r >&9
+    $nc_uq0 "$cli_ip" "$cli_port" </proc/self/fd/9
+    echo >&2 'knock **'
+
+    if [ "$cli_connect" ]; then
+        exec nc $([ "$cli_proto" = udp ] && echo -u) -- "$cli_ip" "$cli_port"
+    else
+        exit 0
+    fi
+fi
+
+##################################################################################################################################
+
+# Server.
+
+[ "$server" ] || fatal '!!!'
+
+if [ "$srv_delete_table" ]; then
+    [ "$srv_reset_table" -o "$srv_load_otp" ] && fatal "option --delete-table cannot be combined with other options"
+    nft delete table inet "$table"
+    exit 0
+fi
+
+[ "$srv_reset_table" -o "$srv_load_otp" ] || fatal "server requires --reset-table, --load-otp, or --delete-table option"
+
+guarded_ports=$(
+    for i in $port_params; do
+        read_port_params "$i"
+        echo -n "$_proto . $_port, "
+    done)
+
+delete_after_use=$(
+    for i in $port_params; do
+        read_port_params "$i"
+        if printf %s "$_flags" | grep -q o; then
+            echo -n "$_proto . $_port, "
+        fi
+    done)
+
+fallbacks=$(
+    for i in $port_params; do
+        read_port_params "$i"
+        fallback=$(otp_hex "$fallback_nonce" "$_key")
+        echo -n "$_proto . $_port . 0x$fallback, "
+    done
+)
+
+if [ "$srv_reset_table" ] || ([ "$srv_load_otp" ] && ! nft list tables | grep -qFx "table inet $table"); then
+    nft destroy table inet "$table"
+    nft -f- <<-EOF
+	table inet $table {
+	
+	    # Watched interfaces (e.g. WAN).
+	    set ifaces {
+	        typeof iif
+	        flags constant
+	        elements = { $ifaces }
+	    }
+	
+	    # Ports to knock-guard.
+	    set guarded_ports {
+	        type inet_proto . inet_service
+	        flags constant
+	        elements = { $guarded_ports }
+	    }
+	
+	    # OTPs configured to be deleted immediately after use.
+	    set delete_after_use {
+	        type inet_proto . inet_service
+	        flags constant
+	        $([ -n "$delete_after_use" ] && echo "elements = { $delete_after_use }")
+	    }
+	
+	    # Fallback OTPs. fallback_nonce should be incremented and --reset-table invoked after use.
+	    set fallback {
+	        typeof meta l4proto . udp dport . @ih,0,256
+	        flags constant
+	        elements = { $fallbacks }
+	    }
+	
+	    # One-Time-"Passwords". To be set every minute with cron.
+	    set otp {
+	        # type inet_proto . inet_service . integer(sha256)
+	        typeof meta l4proto . udp dport . @ih,0,256
+	        flags dynamic
+	        size 100
+	        timeout 70s
+	    }
+	
+	    # Record of recent successful knocks (proto / port & source address).
+	$(for v in 4 6; do cat <<-eof
+	    set authenticated${v} {
+	        type inet_proto . inet_service . ipv${v}_addr
+	        flags dynamic
+	        size 100
+	        timeout 60s
+	    }
+	eof
+	done)
+	
+	    chain prerouting {
+	        type filter hook prerouting priority $priority; policy accept;
+	        jump main
+	    }
+	
+	    chain main {
+	        # Ignore non-WAN-originating packets and non-TCP/UDP.
+	        iif != @ifaces  accept
+	        meta l4proto != {tcp, udp}  accept
+	
+	        # Handle port knocks.
+	        udp length 40  jump potential_knock
+	
+	        # Ignore unguarded ports and established connections.
+	        meta l4proto . th dport != @guarded_ports  accept
+	        ct state related,established  accept
+	
+	        # Drop unauthenticated packets.
+	        meta l4proto . th dport . ip saddr != @authenticated4  counter  drop
+	        meta l4proto . th dport . ip6 saddr != @authenticated6  counter  drop
+	
+	        # Accept authenticated packets.
+	        counter
+	    }
+	
+	    # Make sure we can match UDP and TCP knocking with the same knock packet, and always drop the knock packet at the end.
+	    chain potential_knock {
+	        jump potential_knock_for_udp
+	        jump potential_knock_for_tcp
+	
+	        # If knock packet was marked for deletion, drop. It cannot be a genuine UDP payload since it is a specific sha256.
+	        udp length 0  drop
+	    }
+	
+	$(for p in udp tcp; do cat <<-eof
+	    # Detect OTP knock or fallback knock and handle it.
+	    chain potential_knock_for_$p {
+	        "$p" . udp dport != @guarded_ports  return
+	        "$p" . udp dport . @ih,0,256 @otp \
+	            counter \
+	            goto knock_for_$p
+	        "$p" . udp dport . @ih,0,256 @fallback \
+	            counter \
+	            log prefix "KNOCK: RECEIVED FALLBACK ($(printf %s $p | tr a-z A-Z)) " level alert \
+	            goto knock_for_$p
+	    }
+	
+	    # Authenticate for 60 seconds and optionally delete OTP.
+	    chain knock_for_$p {
+	        add @authenticated4 { "$p" . udp dport . ip saddr }
+	        add @authenticated6 { "$p" . udp dport . ip6 saddr }
+	        log prefix "KNOCK ($(printf %s $p | tr a-z A-Z)) "
+	        "$p" . udp dport @delete_after_use  delete @otp { "$p" . udp dport . @ih,0,256 }
+	        udp length set 0 # <= mark packet for deletion
+	    }
+	eof
+	done)
+	
+	}
+	EOF
+fi
+
+if [ "$srv_load_otp" ]; then
+    d=$(date +%s)
+
+    if [ $((d % 60)) -ge 5 ]; then
+        echo >&2 "Warning: setting OTP at $((d % 60)) seconds past the minute!"
+    fi
+
+    for i in $port_params; do
+        read_port_params "$i"
+        otp=$(otp_hex "$((d / 60 * 60))" "$_key")
+        nft add element inet "$table" otp { "$_proto . $_port . 0x$otp" }
+    done
+fi

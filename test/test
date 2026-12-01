@@ -1,0 +1,246 @@
+#!/bin/sh
+
+set -eu
+
+cd "$(readlink -f "$0" | sed 's|[^/]*$||')"
+
+shells='bash busybox default'
+tests='table connectivity'
+
+dumb_os=
+for i in "$@"; do
+    case $i in
+    --dumb-os) dumb_os=1;;
+    connectivity) tests=connectivity;;
+    esac
+done
+
+if type git >/dev/null; then
+    diff='git diff --no-index'
+else
+    diff='diff -u'
+fi
+
+list_table() {
+    sleep .05
+    printf >&2 '\e[2;7m>>>\e[0m \e[2;1mcompare current table to recorded table...\e[0m\n'
+    nft list table inet testknock |
+    sed -r -e 's/( timeout 1m)? expires ((1m)?[0-9]{1,2}s)[0-9]{1,3}ms/ expires \2#ms/' \
+           -e 's/ (udp \. 53535|tcp \. 22222) \. 0x[0-9a-f]{60,64} expires / [udp|tcp] . [53535|22222] . 0x# expires /'
+}
+
+yes_() {
+    "$@" <<EOF
+y
+EOF
+}
+
+wait_for_handoff() {
+    d=$(date +%s)
+    if [ $(((d + 5) % 60)) -lt 10 ]; then
+        echo >&2
+        printf '\e[2;7m>>>\e[0m \e[2;1msleeping to 5 seconds past the minute (due to OTP handoff)...\e[0m\n'
+        echo >&2
+        sleep $((10 - (d + 5) % 10))
+    fi
+}
+
+test_cmd() {
+    descr=$1
+    test_r=0
+    shift
+    printf >&2 '\e[2;7m>>>\e[0m \e[1m%s\e[2;1m[\e[0;2m%s\e[2;1m]\e[0m\n' "${descr:+$descr }" "$*"
+    "$@" || test_r=$?
+    chmod a+r -R tmp/
+    [ "$test_r" -eq 0 ]
+}
+
+TEST_CMD() {
+    wait_for_handoff
+    test_cmd "$@"
+}
+
+# Substitutions for low-feature OSs.
+if [ "$dumb_os" ]; then
+    shells='default'
+    type trash >/dev/null || trash() { rm -r "$@"; }
+    sleep .001 || sleep() { /bin/sleep "$(($(printf %s "$1" | sed -r 's/^([0-9]*)[^0-9].*$/\1/') + 1))"; }
+    diff() {
+        [ "$(sed 's/[0-9]s/#s/' "$1")" = "$(sed 's/[0-9]s/#s/' "$2")" ] || {
+            printf >&2 'Files %s and %s differ.\n' "$1" "$2"
+            return 1
+        }
+    }
+    diff=diff
+fi
+
+trash -f tmp
+mkdir tmp
+
+##################################################################################################################################
+
+if printf %s "$tests" | grep -w table; then ######################################################################################
+
+printf '\e[7m>>>\e[0m \e[1mRUNNING TABLE TESTS \e[7m<<<\e[0m\n\n'
+
+mkdir tmp/refs
+test_cmd '' patch -sp1 refs/testknock.nft refs/testknock.reset.nft.patch -o tmp/refs/testknock.reset.nft
+test_cmd '' patch -sp1 refs/testknock.nft refs/testknock.client.nft.patch -o tmp/refs/testknock.client.nft
+test_cmd '' patch -sp1 tmp/refs/testknock.client.nft refs/testknock.client2.nft.patch -o tmp/refs/testknock.client2.nft
+test_cmd '' patch -sp1 tmp/refs/testknock.client2.nft refs/testknock.client3.nft.patch -o tmp/refs/testknock.client3.nft
+test_cmd '' patch -sp1 tmp/refs/testknock.client3.nft refs/testknock.client4.nft.patch -o tmp/refs/testknock.client4.nft
+
+for shell in $shells; do (
+    [ "$shell" = default ] && shell=
+
+    tmp="tmp/$shell"
+    [ "$shell" ] && mkdir "$tmp"
+
+    if [ "$shell" = busybox ]; then
+        shell='busybox ash'
+        mkdir $tmp/bin
+        # note: busybox nc doesn't support udp
+        for cmd in grep egrep sed cut awk mktemp xxd date sha256sum sleep; do
+            ln -s /bin/busybox tmp/busybox/$cmd
+        done
+        export PATH="$(readlink -f $tmp/bin):$PATH"
+    fi
+
+    nok="$shell ../nok test.conf"
+
+    printf >&2 '\e[7m>>>\e[0m \e[1mRUNNING TABLE TESTS WITH\e[0m \e[1;31m%s\e[0m \e[2;1mSHELL\e[0m \e[7m<<<\e[0m\n' "${shell:-#sh}"
+
+    test_cmd 'clean' nft destroy table inet testknock
+
+    test_cmd 'test inital load-otp' $nok --load-otp
+    list_table > "$tmp/testknock.init.nft"
+    test_cmd '' $diff refs/testknock.nft "$tmp/testknock.init.nft"
+
+    test_cmd 'test reset-table' $nok --reset-table
+    list_table > $tmp/testknock.reset.nft
+    test_cmd '' $diff tmp/refs/testknock.reset.nft $tmp/testknock.reset.nft
+
+    TEST_CMD 'test load-otp again' $nok --load-otp
+    list_table > $tmp/testknock.loadotp.nft
+    test_cmd '' $diff refs/testknock.nft $tmp/testknock.loadotp.nft
+
+    test_cmd 'test client (tcp, otp deletion)' $nok tcp 22222 127.0.0.1
+    list_table > $tmp/testknock.client.nft
+    test_cmd '' $diff tmp/refs/testknock.client.nft $tmp/testknock.client.nft
+
+    test_cmd 'test client (udp, no otp deletion)' $nok udp 53535 127.0.0.1
+    list_table > $tmp/testknock.client2.nft
+    test_cmd '' $diff tmp/refs/testknock.client2.nft $tmp/testknock.client2.nft
+
+    test_cmd 'test client (tcp, fallback)' yes_ $nok tcp 22222 127.0.0.1 --fallback
+    list_table > $tmp/testknock.client3.nft
+    test_cmd '' $diff tmp/refs/testknock.client3.nft $tmp/testknock.client3.nft
+
+    out=$(test_cmd 'test client (udp, wrong fallback)' yes_ $nok udp 53535 127.0.0.1 --fallback=X 2>&1 | tee /dev/stderr) || {
+        # GNU netcat detects and reports rejections even for UDP
+        printf %s "$out" | grep -qi 'connection refused'
+    }
+    list_table > $tmp/testknock.client4.nft
+    test_cmd '' $diff tmp/refs/testknock.client4.nft $tmp/testknock.client4.nft
+
+    test_cmd "write raw final table to $(readlink -f .)/tmp/TESTKNOCK.FINAL.NFT" nft list table inet testknock > tmp/TESTKNOCK.FINAL.NFT
+    test_cmd 'delete testknock table' $nok --delete-table
+
+    printf >&2 '\e[7m>>>\e[0m \e[1mOK\e[0m \e[7m<<<\e[0m\n\n'
+); done
+
+printf '\e[7m>>>\e[0m \e[1mTABLE TESTS PASSED \e[7m<<<\e[0m\n'
+
+fi ###############################################################################################################################
+
+if printf %s "$tests" | grep -w connectivity; then ###############################################################################
+
+echo
+printf '\e[7m>>>\e[0m \e[1mRUNNING CONNECTIVITY TESTS \e[7m<<<\e[0m\n\n'
+
+ip6_supported=1
+if nc --help 2>&1 | grep -q GNU; then # GNU netcat
+    ip6_supported=
+    nc_ld='nc -l'
+    nc_q0='nc -c'
+else # openbsd/traditional netcat (hopefully)
+    nc_ld='nc -l -d'
+    nc_q0='nc -q0'
+fi
+
+nc_test() {
+    ncopt=$1 ncport=$2 expect=$3 ip=${4-127.0.0.1}
+    $nc_ld $ncopt -s "$ip" -p $ncport < /dev/null > tmp/ncl.out & ncl_pid=$!
+    sleep .05
+    echo ok | $nc_q0 -w1 $ncopt "$ip" $ncport || true
+    sleep .05
+    kill $ncl_pid 2>/dev/null || true
+    case "$expect:$(cat tmp/ncl.out)" in
+    open:ok) return 0;;
+    closed:) return 0;;
+    open:) echo "udp port $ncport should have been open"; exit 1;;
+    closed:ok) echo "udp port $ncport should have been protected"; exit 1;;
+    *) echo >&2 "nc_test: wtf: '$expect:$(cat tmp/ncl.out)'"; exit 1;;
+    esac
+}
+
+TEST_CMD 'test OTP' ../nok test.conf --load-otp
+test_cmd '' nc_test -u 53536 open
+test_cmd '' nc_test -u 53535 closed
+
+TEST_CMD '(test reset and reload)' ../nok test.conf --reset-table --load-otp
+test_cmd '' nc_test -u 53535 closed
+test_cmd '' ../nok test.conf tcp 22222 127.0.0.1
+test_cmd '' nc_test '' 22222 open
+test_cmd '' nc_test -u 53535 closed
+test_cmd '' ../nok test.conf udp 53535 127.0.0.1
+test_cmd '' nc_test -u 53535 open
+
+TEST_CMD 'test fallback' ../nok test.conf --reset-table
+test_cmd '' nc_test -u 53535 closed
+test_cmd '' yes_ ../nok test.conf udp 53535 127.0.0.1 --fallback
+test_cmd '' nc_test -u 53535 open
+test_cmd '' nc_test '' 22222 closed
+test_cmd '' yes_ ../nok test.conf tcp 22222 127.0.0.1 --fallback
+test_cmd '' nc_test '' 22222 open
+test_cmd '' nc_test -u 53535 open
+
+TEST_CMD 'test same OTP for UDP and TCP' ../nok test2.conf --reset-table --load-otp
+test_cmd '' nc_test -u 53535 closed
+test_cmd '' nc_test '' 53535 closed
+test_cmd '' ../nok test.conf udp 53535 127.0.0.1
+test_cmd '' nc_test '' 22222 closed
+test_cmd '' nc_test -u 53535 open
+test_cmd '' nc_test '' 53535 open
+
+TEST_CMD 'test same fallback for UDP and TCP' ../nok test2.conf --reset-table --load-otp
+test_cmd '' nc_test -u 53535 closed
+test_cmd '' nc_test '' 53535 closed
+test_cmd '' yes_ ../nok test2.conf udp 53535 --fallback
+test_cmd '' nc_test '' 22222 closed
+test_cmd '' nc_test -u 53535 open
+test_cmd '' nc_test '' 53535 open
+
+[ "$ip6_supported" ] && {
+TEST_CMD 'test ip6' ../nok test.conf --reset-table --load-otp
+test_cmd '' nc_test -u 53535 closed ::1
+test_cmd '' nc_test '' 22222 closed ::1
+test_cmd '' ../nok test2.conf udp 53535 ::1
+test_cmd '' nc_test -u 53535 open ::1
+test_cmd '' nc_test '' 22222 closed ::1
+test_cmd '' yes_ ../nok test2.conf tcp 22222 ::1 --fallback
+test_cmd '' nc_test -u 53535 open ::1
+test_cmd '' nc_test '' 22222 open ::1
+test_cmd '' nc_test -u 53535 closed # (127.0.0.1)
+test_cmd '' nc_test '' 22222 closed # (127.0.0.1)
+}
+
+echo
+printf '\e[7m>>>\e[0m \e[1mCONNECTIVITY TESTS PASSED \e[7m<<<\e[0m\n'
+
+test_cmd 'delete testknock table' ../nok test.conf --delete-table
+
+fi ###############################################################################################################################
+
+echo
+printf '\e[7m>>>\e[0m \e[1mDONE \e[7m<<<\e[0m\n'

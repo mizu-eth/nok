@@ -1,0 +1,11 @@
+--- tmp/testknock.client2.nft	2026-11-17 19:12:24.115168288 +0000
++++ tmp/testknock.client3.bash.nft	2026-11-17 19:12:24.195166236 +0000
+@@ -84,7 +84,7 @@
+ 	chain potential_knock_for_tcp {
+ 		tcp . udp dport != @guarded_ports return
+ 		tcp . udp dport . @ih,0,256 @otp counter packets 1 bytes 60 goto knock_for_tcp
+-		tcp . udp dport . @ih,0,256 @fallback counter packets 0 bytes 0 log prefix "KNOCK: RECEIVED FALLBACK (TCP) " level alert goto knock_for_tcp
++		tcp . udp dport . @ih,0,256 @fallback counter packets 1 bytes 60 log prefix "KNOCK: RECEIVED FALLBACK (TCP) " level alert goto knock_for_tcp
+ 	}
+ 
+ 	chain knock_for_tcp {

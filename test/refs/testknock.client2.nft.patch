@@ -1,0 +1,21 @@
+--- test/tmp/testknock.client2.nft	2026-11-16 19:46:34.947591505 +0000
++++ test/tmp/testknock.client2.bash.nft	2026-11-16 19:46:34.947591505 +0000
+@@ -31,7 +31,8 @@
+ 		size 100
+ 		flags dynamic,timeout
+ 		timeout 1m
+-		elements = { tcp . 22222 . 127.0.0.1 expires 59s#ms }
++		elements = { udp . 53535 . 127.0.0.1 expires 59s#ms,
++			     tcp . 22222 . 127.0.0.1 expires 59s#ms }
+ 	}
+ 
+ 	chain input {
+@@ -70,7 +70,7 @@
+ 
+ 	chain potential_knock_for_udp {
+ 		udp . udp dport != @guarded_ports return
+-		udp . udp dport . @ih,0,256 @otp counter packets 0 bytes 0 goto knock_for_udp
++		udp . udp dport . @ih,0,256 @otp counter packets 1 bytes 60 goto knock_for_udp
+ 		udp . udp dport . @ih,0,256 @fallback counter packets 0 bytes 0 log prefix "KNOCK: RECEIVED FALLBACK (UDP) " level alert goto knock_for_udp
+ 	}
+ 

@@ -1,0 +1,100 @@
+table inet testknock {
+	set ifaces {
+		typeof iif
+		flags constant
+		elements = { "lo" }
+	}
+
+	set guarded_ports {
+		type inet_proto . inet_service
+		flags constant
+		elements = { udp . 53535,
+			     tcp . 22222 }
+	}
+
+	set delete_after_use {
+		type inet_proto . inet_service
+		flags constant
+		elements = { tcp . 22222 }
+	}
+
+	set fallback {
+		typeof meta l4proto . udp dport . @ih,0,256
+		flags constant
+		elements = { udp . 53535 . 0x3fee0b0f3d23f507cf99c21fee6ab4f01542556b43e512b9437e663f0e50c4af,
+			     tcp . 22222 . 0x691a54345ed7dccfd11c005175afa0f0290586e2f5036714dd8c100a9091f9c5 }
+	}
+
+	set otp {
+		typeof meta l4proto . udp dport . @ih,0,256
+		size 100
+		flags dynamic,timeout
+		timeout 1m10s
+		elements = { [udp|tcp] . [53535|22222] . 0x# expires 1m9s#ms,
+			     [udp|tcp] . [53535|22222] . 0x# expires 1m9s#ms }
+	}
+
+	set authenticated4 {
+		type inet_proto . inet_service . ipv4_addr
+		size 100
+		flags dynamic,timeout
+		timeout 1m
+	}
+
+	set authenticated6 {
+		type inet_proto . inet_service . ipv6_addr
+		size 100
+		flags dynamic,timeout
+		timeout 1m
+	}
+
+	chain prerouting {
+		type filter hook prerouting priority dstnat - 10; policy accept;
+		jump main
+	}
+
+	chain main {
+		iif != @ifaces accept
+		meta l4proto != { tcp, udp } accept
+		udp length 40 jump potential_knock
+		meta l4proto . th dport != @guarded_ports accept
+		ct state established,related accept
+		meta l4proto . th dport . ip saddr != @authenticated4 counter packets 0 bytes 0 drop
+		meta l4proto . th dport . ip6 saddr != @authenticated6 counter packets 0 bytes 0 drop
+		counter packets 0 bytes 0
+	}
+
+	chain potential_knock {
+		jump potential_knock_for_udp
+		jump potential_knock_for_tcp
+		udp length 0 drop
+	}
+
+	chain potential_knock_for_udp {
+		udp . udp dport != @guarded_ports return
+		udp . udp dport . @ih,0,256 @otp counter packets 0 bytes 0 goto knock_for_udp
+		udp . udp dport . @ih,0,256 @fallback counter packets 0 bytes 0 log prefix "KNOCK: RECEIVED FALLBACK (UDP) " level alert goto knock_for_udp
+	}
+
+	chain knock_for_udp {
+		add @authenticated4 { udp . udp dport . ip saddr }
+		add @authenticated6 { udp . udp dport . ip6 saddr }
+		log prefix "KNOCK (UDP) "
+		udp . udp dport @delete_after_use delete @otp { udp . udp dport . @ih,0,256 }
+		udp length set 0
+	}
+
+	chain potential_knock_for_tcp {
+		tcp . udp dport != @guarded_ports return
+		tcp . udp dport . @ih,0,256 @otp counter packets 0 bytes 0 goto knock_for_tcp
+		tcp . udp dport . @ih,0,256 @fallback counter packets 0 bytes 0 log prefix "KNOCK: RECEIVED FALLBACK (TCP) " level alert goto knock_for_tcp
+	}
+
+	chain knock_for_tcp {
+		add @authenticated4 { tcp . udp dport . ip saddr }
+		add @authenticated6 { tcp . udp dport . ip6 saddr }
+		log prefix "KNOCK (TCP) "
+		tcp . udp dport @delete_after_use delete @otp { tcp . udp dport . @ih,0,256 }
+		udp length set 0
+	}
+}

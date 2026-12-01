@@ -1,0 +1,11 @@
+--- a/test/tmp/testknock.client3.nft
++++ b/test/tmp/testknock.client4.bash.nft
+@@ -67,7 +67,7 @@ table inet testknock {
+ 		ct state established,related accept
+ 		meta l4proto . th dport . ip saddr != @authenticated4 counter packets 0 bytes 0 drop
+ 		meta l4proto . th dport . ip6 saddr != @authenticated6 counter packets 0 bytes 0 drop
+-		counter packets 0 bytes 0
++		counter packets 1 bytes 60
+ 	}
+ 
+ 	chain potential_knock {
